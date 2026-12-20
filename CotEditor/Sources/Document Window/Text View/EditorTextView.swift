@@ -664,9 +664,35 @@ final class EditorTextView: NSTextView, CurrentLineHighlighting, MultiCursorEdit
     }
     
     
+    override func copy(_ sender: Any?) {
+        
+        let insertionRanges = self.insertionRanges
+        
+        // copy whole lines if nothing is selected
+        guard insertionRanges.allSatisfy(\.isEmpty) else { return super.copy(sender) }
+        
+        if !self.writeWholeLines(for: insertionRanges) {
+            NSSound.beep()
+        }
+    }
+    
+    
     override func cut(_ sender: Any?) {
         
         let insertionRanges = self.insertionRanges
+        
+        // cut whole lines if nothing is selected
+        if insertionRanges.allSatisfy(\.isEmpty) {
+            guard
+                self.isEditable,
+                self.writeWholeLines(for: insertionRanges),
+                let context = self.string.deleteLine(in: insertionRanges)
+            else { return NSSound.beep() }
+            
+            self.edit(with: context, actionName: String(localized: "Cut", table: "MainMenu", comment: "verb; undo action name"))
+            return
+        }
+        
         self.setSelectedRangesWithUndo(insertionRanges)
         
         super.cut(sender)
@@ -1099,6 +1125,34 @@ final class EditorTextView: NSTextView, CurrentLineHighlighting, MultiCursorEdit
             return true
         }
         
+        // paste whole lines (copied without selection) above the current lines
+        if pboard.name == .general,
+           pboard.types?.contains(.wholeLines) == true,
+           let pasteboardString = pboard.string(forType: .string),
+           let ranges = self.rangesForUserTextChange?.map(\.rangeValue),
+           ranges.allSatisfy(\.isEmpty)
+        {
+            // standardize line endings beforehand, as the delegate would otherwise replace the text by itself
+            // and reject this change, so that the text would be pasted once more by super
+            let string = self.isApprovedTextChange
+                ? pasteboardString
+                : pasteboardString.replacingLineEndings(with: self.lineEnding)
+            let lineStarts = ranges
+                .map { (self.string as NSString).lineRange(for: $0).location }
+                .uniqued
+                .sorted()
+            let replacementRanges = lineStarts.map { NSRange(location: $0, length: 0) }
+            let strings = [String](repeating: string, count: lineStarts.count)
+            
+            // keep the cursors at their positions in the original lines
+            let length = (string as NSString).length
+            let selectedRanges = ranges.map { range in
+                NSRange(location: range.location + lineStarts.count(where: { $0 <= range.location }) * length, length: 0)
+            }
+            
+            if self.replace(with: strings, ranges: replacementRanges, selectedRanges: selectedRanges) { return true }
+        }
+        
         // paste a single string to all insertion points
         if pboard.name == .general,
            pboard.types?.contains(.multipleTextSelection) == false,
@@ -1176,6 +1230,14 @@ final class EditorTextView: NSTextView, CurrentLineHighlighting, MultiCursorEdit
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         
         switch item.action {
+            case #selector(copy(_:)):
+                // -> Enabled also without selection to copy whole lines.
+                return !self.string.isEmpty
+            
+            case #selector(cut(_:)):
+                // -> Enabled also without selection to cut whole lines.
+                return self.isEditable && !self.string.isEmpty
+            
             case #selector(pasteAsIs):
                 return self.isEditable && NSPasteboard.general.canReadObject(forClasses: [NSString.self], options: nil)
             
