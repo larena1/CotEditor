@@ -1,0 +1,143 @@
+name: Build patched CotEditor
+
+# Builds the latest stable CotEditor release with the commit at the tip of
+# the patch branch applied on top, and publishes it as a release of this fork.
+# Runs daily and skips the build if the release for that tag already exists.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (empty: latest stable release)"
+        required: false
+        default: ""
+      force:
+        description: "Rebuild even if a release for this tag already exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write  # create releases
+  actions: write   # re-enable this workflow to keep the schedule alive
+
+concurrency:
+  group: build-patched
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: coteditor/CotEditor
+  PATCH_BRANCH: whole-line-copy
+  RELEASE_SUFFIX: wholeline
+
+jobs:
+  build:
+    runs-on: xcode-27
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.tag }}
+      INPUT_FORCE: ${{ inputs.force }}
+
+    steps:
+      - name: Determine upstream tag
+        id: release
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)
+          fi
+          name="$tag-$RELEASE_SUFFIX"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$name" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            if [ "$INPUT_FORCE" = "true" ]; then
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Release $name already exists, nothing to do."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Check out patch branch
+        if: steps.release.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.PATCH_BRANCH }}
+          fetch-depth: 0
+
+      - name: Apply patch onto upstream tag
+        if: steps.release.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "+refs/tags/$TAG:refs/tags/$TAG"
+          git checkout --detach "refs/tags/$TAG"
+          # the patch is kept as a single commit at the tip of the patch branch
+          git -c user.name=ci -c user.email=ci@localhost cherry-pick "origin/$PATCH_BRANCH"
+          echo "PATCH_SHA=$(git rev-parse --short "origin/$PATCH_BRANCH")" >> "$GITHUB_ENV"
+
+      - name: Show environment
+        if: steps.release.outputs.skip != 'true'
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Switch to ad-hoc code signing
+        if: steps.release.outputs.skip != 'true'
+        run: |
+          # same switch as described in the README section "Build for ad-hoc usage"
+          sed -i '' 's|^//#include "CodeSigning-AdHoc.xcconfig"|#include "CodeSigning-AdHoc.xcconfig"|' Configurations/CodeSigning.xcconfig
+          grep -q '^#include "CodeSigning-AdHoc.xcconfig"' Configurations/CodeSigning.xcconfig
+
+      - name: Build
+        if: steps.release.outputs.skip != 'true'
+        run: |
+          xcodebuild build \
+            -project CotEditor.xcodeproj \
+            -scheme CotEditor \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath build \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            -quiet
+
+      - name: Package
+        if: steps.release.outputs.skip != 'true'
+        env:
+          NAME: ${{ steps.release.outputs.name }}
+        run: |
+          app=build/Build/Products/Release/CotEditor.app
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" "CotEditor-$NAME.zip"
+          shasum -a 256 "CotEditor-$NAME.zip" | tee "CotEditor-$NAME.zip.sha256"
+
+      - name: Publish release
+        if: steps.release.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          NAME: ${{ steps.release.outputs.name }}
+          EXISTS: ${{ steps.release.outputs.exists }}
+        run: |
+          if [ "$EXISTS" = "true" ]; then
+            gh release delete "$NAME" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          # keep beta and RC builds from becoming the "latest" release that install.sh fetches
+          prerelease=()
+          case "$TAG" in
+            *-*) prerelease=(--prerelease) ;;
+          esac
+          gh release create "$NAME" "CotEditor-$NAME.zip" "CotEditor-$NAME.zip.sha256" \
+            "${prerelease[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "CotEditor $TAG + whole-line copy" \
+            --notes "CotEditor [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) with the whole-line copy/cut patch ($PATCH_SHA) applied. Ad-hoc signed, not notarized."
+
+      - name: Keep schedule alive
+        if: always()
+        run: |
+          # scheduled workflows are paused after 60 days without repository activity
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
